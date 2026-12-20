@@ -39,9 +39,9 @@ public final class CensorshipCircumventionConfig {
     }
 
     /**
-     * Built-in priority order: githubassets first (the front that official Android users in mainland China
-     * report as working, Signal-Android issue #15094, and the one that passed the full send/attachment tests),
-     * then redditstatic, then pinterest.
+     * Candidate pool from the official Signal Android fConfig (githubassets, redditstatic, pinterest).
+     * The order is only the initial pick and tie-breaker; {@link FrontManager} always selects the
+     * lowest-latency healthy front automatically.
      */
     private static final List<FrontDef> FRONT_POOL = List.of(new FrontDef("githubassets",
                     "https://github.githubassets.com"),

@@ -67,9 +67,12 @@ jobs:
         run: |
           set -euo pipefail
           BIN=build/install/signal-cli/bin/signal-cli
-          "$BIN" --version | tee /dev/stderr | grep -q "${{ steps.ver.outputs.version }}"
-          "$BIN" --help | grep -q -- '--censorship-circumvention'
-          if "$BIN" --help | grep -q -- '--fronts'; then
+          version_out=$("$BIN" --version)
+          printf '%s\n' "$version_out" >&2
+          grep -qF "${{ steps.ver.outputs.version }}" <<<"$version_out"
+          help_out=$("$BIN" --help)
+          grep -qF -- '--censorship-circumvention' <<<"$help_out"
+          if grep -qF -- '--fronts' <<<"$help_out"; then
             echo 'unexpected --fronts option (should be automatic only)' >&2
             exit 1
           fi
@@ -117,10 +120,13 @@ jobs:
           set -euo pipefail
           IMAGE="${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:v${{ steps.ver.outputs.version }}"
           echo "Testing $IMAGE"
-          docker run --rm "$IMAGE" --version | tee /dev/stderr | grep -q "${{ steps.ver.outputs.version }}"
-          docker run --rm "$IMAGE" --help | grep -q -- '--censorship-circumvention'
+          version_out=$(docker run --rm "$IMAGE" --version)
+          printf '%s\n' "$version_out" >&2
+          grep -qF "${{ steps.ver.outputs.version }}" <<<"$version_out"
+          help_out=$(docker run --rm "$IMAGE" --help)
+          grep -qF -- '--censorship-circumvention' <<<"$help_out"
           # Default command resolution (override the entrypoint so no real daemon/account is needed).
           out=$(docker run --rm --entrypoint /bin/sh "$IMAGE" -c 'CENSORSHIP_CIRCUMVENTION=1 SIGNAL_CLI_BIN=/bin/echo /usr/local/bin/entrypoint.sh')
           echo "default entrypoint invocation: $out"
-          echo "$out" | grep -q -- '--censorship-circumvention'
-          echo "$out" | grep -q -- 'daemon --http=0.0.0.0:8080 --no-receive-stdout'
+          grep -qF -- '--censorship-circumvention' <<<"$out"
+          grep -qF -- 'daemon --http=0.0.0.0:8080 --no-receive-stdout' <<<"$out"

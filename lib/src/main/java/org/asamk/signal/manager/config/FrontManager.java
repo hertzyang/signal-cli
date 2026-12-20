@@ -29,16 +29,18 @@ import java.util.concurrent.atomic.AtomicReference;
 /**
  * "Aware" selection of Fastly domain-fronting fronts (githubassets / redditstatic / pinterest):
  * <ul>
- *   <li><b>Priority</b>: the built-in order of the front pool gives each front a rank (githubassets, then
- *       redditstatic, then pinterest). Rank is added to the latency score as a small penalty, so priority
- *       wins when latencies are close. There is intentionally no user-facing front selection option.</li>
+ *   <li><b>Selection</b>: the front with the lowest measured latency (EWMA) is always preferred; the built-in
+ *       order is only the initial guess and tie-breaker. There is intentionally no user-facing front selection
+ *       option.</li>
  *   <li><b>Backoff</b>: every transport failure or HTTP 5xx/429 puts that front in exponential backoff
- *       (5s, 10s, 20s, ... capped at 120s); a success resets it. A dead front is not hammered.</li>
- *   <li><b>Failover</b>: if the current front fails, the request is switched to the next-best available front
- *       (in-place retry when the request body is repeatable, otherwise at least the following requests use it).</li>
- *   <li><b>Continuous probing</b>: a daemon thread probes every front every 30s via the Signal front endpoint
- *       and updates an EWMA latency. If another front's score is clearly better (hysteresis 15 ms), the current
- *       front is switched to it.</li>
+ *       (5s, 10s, 20s, ... capped at 30s); a success resets it. Backed-off fronts are skipped while probing and
+ *       re-probed once their backoff expires, so a recovered front is picked up automatically.</li>
+ *   <li><b>Failover</b>: every attempt has short connect/read/write timeouts; on timeout or HTTP 5xx/429 the
+ *       request is immediately retried on the next-best available front (when the request body is repeatable),
+ *       and the failed front is put in backoff so subsequent requests avoid it.</li>
+ *   <li><b>Continuous probing</b>: a daemon thread probes every available front every 5s via the Signal front
+ *       endpoint and updates an EWMA latency. The current front switches to the lowest-latency candidate; a
+ *       front in backoff is never promoted until it recovers.</li>
  * </ul>
  * Only the OkHttp paths (REST/CDN/storage/CDSI/SVR2) go through this manager. The libsignal native chat
  * WebSocket uses fronts compiled into libsignal itself and is not controlled here.
@@ -48,15 +50,16 @@ public final class FrontManager {
     private static final Logger logger = LoggerFactory.getLogger(FrontManager.class);
 
     private static final long PROBE_INITIAL_DELAY_MS = 1_500;
-    private static final long PROBE_INTERVAL_MS = 30_000;
+    private static final long PROBE_INTERVAL_MS = 5_000;
     private static final long PROBE_TIMEOUT_MS = 4_000;
     private static final long BASE_BACKOFF_MS = 5_000;
-    private static final long MAX_BACKOFF_MS = 120_000;
+    private static final long MAX_BACKOFF_MS = 30_000;
     private static final double EWMA_ALPHA = 0.3;
-    private static final double PRIORITY_STEP_MS = 20.0;
-    private static final double HYSTERESIS_MS = 15.0;
     private static final double UNKNOWN_LATENCY_MS = 400.0;
     private static final int MAX_ATTEMPTS = 3;
+    private static final long REQUEST_CONNECT_TIMEOUT_MS = 1_500;
+    private static final long REQUEST_READ_TIMEOUT_MS = 4_000;
+    private static final long REQUEST_WRITE_TIMEOUT_MS = 4_000;
     private static final String PROBE_HOST_HEADER = "chat-signal.global.ssl.fastly.net";
 
     private static volatile FrontManager instance;
@@ -78,7 +81,7 @@ public final class FrontManager {
     ) {
         this.fronts = new ArrayList<>(specs.size());
         for (int i = 0; i < specs.size(); i++) {
-            this.fronts.add(new Front(specs.get(i).name(), specs.get(i).domain(), i));
+            this.fronts.add(new Front(specs.get(i).name(), specs.get(i).domain()));
         }
         this.probeClient = buildProbeClient(trustStore, connectionSpec);
         this.interceptor = new SelectionInterceptor(this);
@@ -114,7 +117,7 @@ public final class FrontManager {
                 PROBE_INTERVAL_MS,
                 TimeUnit.MILLISECONDS);
         instance = manager;
-        logger.info("Front manager started: priority={}, probe every {}s, backoff {}..{}ms",
+        logger.info("Front manager started: fronts={}, probe every {}s, backoff {}..{}ms",
                 manager.describe(),
                 PROBE_INTERVAL_MS / 1000,
                 BASE_BACKOFF_MS,
@@ -155,7 +158,7 @@ public final class FrontManager {
             // still has a chance instead of failing locally without touching the network.
             best = pickBest(now, excluded, false);
         }
-        if (best != null && best != cur) {
+        if (best != null && best != cur && (best.available(now) || cur == null)) {
             switchTo(best,
                     cur == null
                             ? "initial"
@@ -188,13 +191,17 @@ public final class FrontManager {
         final long backoffMs = Math.min(MAX_BACKOFF_MS,
                 BASE_BACKOFF_MS << Math.min(front.consecutiveFailures - 1, 10));
         front.backoffUntil = now + backoffMs;
-        logger.warn("Front {} failed ({}); backing off {} ms", front.name, error, backoffMs);
+        if (front.consecutiveFailures == 1) {
+            logger.warn("Front {} failed ({}); backing off {} ms", front.name, error, backoffMs);
+        } else {
+            logger.debug("Front {} failed ({}); backing off {} ms (failure #{})",
+                    front.name, error, backoffMs, front.consecutiveFailures);
+        }
 
         if (current.get() == front) {
-            Front next = pickBest(now, Collections.singleton(front), true);
-            if (next == null) {
-                next = pickBest(now, Collections.singleton(front), false);
-            }
+            // Never promote a front that is itself in backoff; keep the last current front until a healthy
+            // candidate is available again.
+            final Front next = pickBest(now, Collections.singleton(front), true);
             if (next != null) {
                 switchTo(next, "failover after " + front.name + " failed (" + error + ")");
             }
@@ -244,11 +251,9 @@ public final class FrontManager {
     synchronized void considerSwitch() {
         final long now = System.currentTimeMillis();
         final var cur = current.get();
-        Front best = pickBest(now, null, true);
+        final Front best = pickBest(now, null, true);
         if (best == null) {
-            best = pickBest(now, null, false);
-        }
-        if (best == null) {
+            // Every front is in backoff: keep the current selection until probing finds a healthy one.
             return;
         }
         if (cur == null) {
@@ -262,7 +267,7 @@ public final class FrontManager {
             switchTo(best, cur.name + " is in backoff");
             return;
         }
-        if (best.score() + HYSTERESIS_MS < cur.score()) {
+        if (best.score() < cur.score()) {
             switchTo(best,
                     String.format("lower score %.0f ms (ewma %.0f ms) vs %s %.0f ms (ewma %.0f ms)",
                             best.score(),
@@ -301,10 +306,14 @@ public final class FrontManager {
 
     private void probeAll() {
         try {
-            // Probe all fronts in parallel so one hanging front (4 s timeout) doesn't delay the others.
+            // Probe all available fronts in parallel so one hanging front doesn't delay the others.
+            // Backed-off fronts are skipped here and probed again once their backoff expires.
+            final long now = System.currentTimeMillis();
             final List<java.util.concurrent.Future<?>> futures = new ArrayList<>(fronts.size());
             for (final var f : fronts) {
-                futures.add(probePool.submit(() -> probeOne(f)));
+                if (f.available(now)) {
+                    futures.add(probePool.submit(() -> probeOne(f)));
+                }
             }
             for (final var future : futures) {
                 try {
@@ -394,7 +403,14 @@ public final class FrontManager {
                         .build();
                 final long start = System.nanoTime();
                 try {
-                    final Response response = chain.proceed(rewritten);
+                    // Fail over quickly when the selected front is blackholed. Keep WebSocket upgrades on the
+                    // original long-lived read timeout so idle sockets are not dropped.
+                    final Response response = isWebSocket(original)
+                            ? chain.proceed(rewritten)
+                            : chain.withConnectTimeout((int) REQUEST_CONNECT_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+                                    .withReadTimeout((int) REQUEST_READ_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+                                    .withWriteTimeout((int) REQUEST_WRITE_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+                                    .proceed(rewritten);
                     final long ms = (System.nanoTime() - start) / 1_000_000L;
                     if (response.code() >= 500 || response.code() == 429) {
                         manager.reportFailure(front, "HTTP " + response.code());
@@ -431,6 +447,10 @@ public final class FrontManager {
             throw new IOException("All domain-fronting fronts failed");
         }
 
+        private static boolean isWebSocket(final Request request) {
+            return "websocket".equalsIgnoreCase(request.header("Upgrade"));
+        }
+
         private static boolean canRetry(final Request original) {
             final var body = original.body();
             return body == null || !body.isOneShot();
@@ -443,7 +463,6 @@ public final class FrontManager {
 
         final String name;
         final String domain;
-        final int priority;
         volatile double ewmaMs = Double.NaN;
         volatile long lastMs = -1;
         volatile long lastProbeMs = 0;
@@ -453,10 +472,9 @@ public final class FrontManager {
         volatile long totalFailed = 0;
         volatile String lastError = null;
 
-        Front(final String name, final String domain, final int priority) {
+        Front(final String name, final String domain) {
             this.name = name;
             this.domain = domain;
-            this.priority = priority;
         }
 
         boolean available(final long now) {
@@ -464,7 +482,7 @@ public final class FrontManager {
         }
 
         double score() {
-            return (Double.isNaN(ewmaMs) ? UNKNOWN_LATENCY_MS : ewmaMs) + priority * PRIORITY_STEP_MS;
+            return Double.isNaN(ewmaMs) ? UNKNOWN_LATENCY_MS : ewmaMs;
         }
 
         public String name() {

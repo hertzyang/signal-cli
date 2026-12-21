@@ -24,13 +24,13 @@ final class SignalWebSocketHealthMonitor implements HealthMonitor {
     /**
      * This is the amount of time in between sent keep alives. Must be greater than [KEEP_ALIVE_TIMEOUT]
      */
-    private static final long KEEP_ALIVE_SEND_CADENCE = TimeUnit.SECONDS.toMillis(30);
+    private static final long KEEP_ALIVE_SEND_CADENCE = TimeUnit.SECONDS.toMillis(15);
 
     /**
      * This is the amount of time we will wait for a response to the keep alive before we consider the websockets dead.
      * It is required that this value be less than [KEEP_ALIVE_SEND_CADENCE]
      */
-    private static final long KEEP_ALIVE_TIMEOUT = TimeUnit.SECONDS.toMillis(20);
+    private static final long KEEP_ALIVE_TIMEOUT = TimeUnit.SECONDS.toMillis(10);
 
     private final Executor executor = Executors.newSingleThreadExecutor();
     private final SleepTimer sleepTimer;

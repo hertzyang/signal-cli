@@ -1,0 +1,33 @@
+diff --git a/rust/net/infra/src/route/proxy.rs b/rust/net/infra/src/route/proxy.rs
+index 5a09b0f..f0ff6cd 100644
+--- a/rust/net/infra/src/route/proxy.rs
++++ b/rust/net/infra/src/route/proxy.rs
+@@ -425,13 +425,23 @@ impl ConnectionProxyConfig {
+                 providers,
+                 user_agent,
+             } => {
+-                let sni_index = context.random_usize();
++                // Emit every configured SNI as its own route (starting from a random offset)
++                // instead of selecting a single random SNI per provider. The route scheduler then
++                // tries the candidates with its normal staggering and per-route backoff, so a
++                // broken/blocked front fails fast and the connection can recover on a healthy
++                // sibling within the same connection attempt.
++                let start_index = context.random_usize();
++                let base_user_agent = user_agent.clone();
+                 providers
+                     .iter()
+-                    .map(|provider| {
+-                        ConcreteProxyConfig::Reflector(
+-                            provider.pick_sni(sni_index, user_agent.clone()),
+-                        )
++                    .flat_map(move |provider| {
++                        let user_agent = base_user_agent.clone();
++                        (0..provider.sni_list.len()).map(move |offset| {
++                            ConcreteProxyConfig::Reflector(provider.pick_sni(
++                                start_index.wrapping_add(offset),
++                                user_agent.clone(),
++                            ))
++                        })
+                     })
+                     .collect()
+             }

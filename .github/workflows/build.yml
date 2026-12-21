@@ -20,7 +20,67 @@ env:
   IMAGE_NAME: ${{ github.repository_owner }}/signal-cli
 
 jobs:
+  build-libsignal-native:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Resolve libsignal version and patch
+        id: libsignal
+        run: |
+          set -euo pipefail
+          VERSION=$(tr -d '[:space:]' < libsignal-version)
+          test -n "$VERSION"
+          PATCH="patches/libsignal-${VERSION}-reflector-all-snis.patch"
+          test -f "$PATCH"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "patch=${PATCH}" >> "$GITHUB_OUTPUT"
+
+      - name: Install native build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y clang cmake libclang-dev make python3 unzip patch curl
+          curl -fsSL --retry 3 -o /tmp/protoc.zip \
+            "https://github.com/protocolbuffers/protobuf/releases/download/v29.3/protoc-29.3-linux-x86_64.zip"
+          sudo unzip -q -o /tmp/protoc.zip -d /usr/local bin/protoc 'include/*'
+          protoc --version
+
+      - name: Download and patch libsignal source
+        run: |
+          set -euo pipefail
+          VERSION="${{ steps.libsignal.outputs.version }}"
+          mkdir -p /tmp/libsignal-src
+          curl -fsSL --retry 3 -o /tmp/libsignal.tar.gz \
+            "https://github.com/signalapp/libsignal/archive/refs/tags/v${VERSION}.tar.gz"
+          tar -xzf /tmp/libsignal.tar.gz -C /tmp/libsignal-src --strip-components=1
+          cd /tmp/libsignal-src
+          patch -p1 < "$GITHUB_WORKSPACE/${{ steps.libsignal.outputs.patch }}"
+          rustup toolchain install "$(cat rust-toolchain)" --profile minimal
+
+      - name: Build patched libsignal JNI library
+        run: |
+          set -euo pipefail
+          cd /tmp/libsignal-src
+          bash java/build_jni.sh server
+          NATIVE=java/server/src/main/resources/libsignal_jni_amd64.so
+          test -f "$NATIVE"
+          ls -lh "$NATIVE"
+          file "$NATIVE"
+          sha256sum "$NATIVE"
+
+      - name: Upload patched libsignal native library
+        uses: actions/upload-artifact@v4
+        with:
+          name: libsignal-jni-amd64
+          path: /tmp/libsignal-src/java/server/src/main/resources/libsignal_jni_amd64.so
+          if-no-files-found: error
+          retention-days: 1
+
   build-and-push:
+    needs: build-libsignal-native
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -57,6 +117,25 @@ jobs:
           echo "Using prebuilt native jar: $JAR"
           echo "LIBSIGNAL_JAR=${JAR}" >> "$GITHUB_ENV"
 
+      - name: Download patched libsignal native library
+        uses: actions/download-artifact@v4
+        with:
+          name: libsignal-jni-amd64
+          path: /tmp/libsignal-native
+
+      - name: Patch libsignal-client jar with rebuilt native
+        run: |
+          set -euo pipefail
+          NATIVE=/tmp/libsignal-native/libsignal_jni_amd64.so
+          test -f "$NATIVE"
+          test -f "$LIBSIGNAL_JAR"
+          want=$(sha256sum "$NATIVE" | awk '{print $1}')
+          echo "Patched native SHA256: $want"
+          jar uf "$LIBSIGNAL_JAR" -C /tmp/libsignal-native libsignal_jni_amd64.so
+          got=$(unzip -p "$LIBSIGNAL_JAR" libsignal_jni_amd64.so | sha256sum | awk '{print $1}')
+          test "$got" = "$want"
+          echo "Replaced libsignal_jni_amd64.so in $LIBSIGNAL_JAR"
+
       - name: Build patched signal-cli distribution
         run: |
           set -euo pipefail
@@ -77,6 +156,11 @@ jobs:
             exit 1
           fi
           test -f build/install/signal-cli/lib/libsignal-client-*.jar
+          BUILT_JAR=$(find build/install/signal-cli/lib -name 'libsignal-client-*.jar' | head -1)
+          want=$(sha256sum /tmp/libsignal-native/libsignal_jni_amd64.so | awk '{print $1}')
+          got=$(unzip -p "$BUILT_JAR" libsignal_jni_amd64.so | sha256sum | awk '{print $1}')
+          echo "Built jar native SHA256: $got"
+          test "$got" = "$want"
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
